@@ -1,4 +1,4 @@
-"""Output generator: renders the directory tree and assembles the final markdown document."""
+"""Render the directory tree and assemble the Markdown document."""
 
 from __future__ import annotations
 
@@ -12,6 +12,13 @@ LANGUAGE_MAP = {
     ".py": "python",
     ".js": "javascript",
     ".ts": "typescript",
+    ".tsx": "tsx",
+    ".jsx": "jsx",
+    ".vue": "vue",
+    ".svelte": "svelte",
+    ".cs": "csharp",
+    ".kt": "kotlin",
+    ".swift": "swift",
     ".md": "markdown",
     ".json": "json",
     ".yaml": "yaml",
@@ -50,8 +57,10 @@ _DEFAULT_MARKER = "//"
 
 
 def language_for(relative_path: str) -> str:
-    """Infer a markdown fence language from the file extension."""
+    """Infer a Markdown fence language from the file extension."""
     name = relative_path.rsplit("/", 1)[-1].lower()
+    if name in {"dockerfile", "makefile"}:
+        return {"dockerfile": "dockerfile", "makefile": "makefile"}[name]
     dot = name.rfind(".")
     if dot <= 0:  # no extension, or dotfiles like '.gitignore'
         return ""
@@ -82,7 +91,7 @@ class _Node:
 
 
 class TreeRenderer:
-    """ASCII tree with box-drawing characters."""
+    """Tree with box-drawing characters."""
 
     def render(self, root_name: str, directories: list[str], files: list[str]) -> str:
         root = _Node()
@@ -123,15 +132,17 @@ class MarkdownFormatter:
 
     def format(self, result: ScanResult) -> str:
         body = self._render_body(result)
-        # The header reports the final document's own size, so assemble, measure, reassemble.
+        # The header reports the final document's own size, so iterate until
+        # the reported tokens and characters match the final document exactly.
         tokens = chars = 0
-        for _ in range(2):
+        for _ in range(20):
             doc = self._render_header(result, tokens, chars) + body
-            tokens = estimate_tokens(doc)
-            chars = len(doc)
-        return doc
-
-    # -- sections -----------------------------------------------------------
+            new_tokens = estimate_tokens(doc)
+            new_chars = len(doc)
+            if new_tokens == tokens and new_chars == chars:
+                return doc
+            tokens, chars = new_tokens, new_chars
+        return self._render_header(result, tokens, chars) + body
 
     def _render_header(self, result: ScanResult, tokens: int, chars: int) -> str:
         dt = datetime.now().astimezone()
@@ -148,6 +159,7 @@ class MarkdownFormatter:
             f"- **Files Scanned:** {format_count(result.files_scanned)}\n"
             f"- **Files Included:** {format_count(result.files_included)}\n"
             f"- **Files Skipped:** {format_count(result.files_skipped)}\n"
+            f"- **Directories Pruned:** {format_count(result.directories_pruned)}\n"
             f"- **Estimated Tokens:** {format_count(tokens)} (~{format_count(chars)} characters)\n"
             f"- **Total Source Size:** {format_size(result.total_bytes)}\n"
             "\n"
@@ -180,7 +192,7 @@ class MarkdownFormatter:
                 return (
                     f"{header}\n"
                     f"[Binary file: {entry.mime_type}, {format_size(entry.size_bytes)}"
-                    " — content omitted]\n"
+                    "; content omitted]\n"
                 )
             # Base64 content dumped (--show-binary)
             fence = fence_for(entry.content)
@@ -205,18 +217,10 @@ class MarkdownFormatter:
             notice = (
                 f"{marker} [Content truncated: file is {format_size(entry.size_bytes)}, "
                 f"max allowed is {self._size_label}]\n"
-                f"{marker} First {TRUNCATED_LINE_COUNT} lines shown below:\n"
+                f"{marker} Up to {TRUNCATED_LINE_COUNT} lines, "
+                f"capped at 256KB or {self._size_label} if smaller, shown below:\n"
             )
-            if entry.omitted_lines > 0:
-                tail = (
-                    f"\n{marker} [... {format_count(entry.omitted_lines)}"
-                    " more lines omitted ...]"
-                )
-            elif entry.head_cut:
-                tail = f"\n{marker} [... remainder omitted ...]"
-            else:
-                shown = len(body.splitlines())
-                tail = f"\n{marker} [all {shown} line(s) shown; file exceeds the size limit]"
+            tail = f"\n{marker} [... remainder omitted ...]"
             return f"{header}\n{open_fence}\n{notice}{body}{tail}\n{fence}\n"
 
         return f"{header}\n{open_fence}\n{body}\n{fence}\n"

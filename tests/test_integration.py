@@ -1,4 +1,4 @@
-"""End-to-end: synthetic project in, markdown document out."""
+"""End-to-end test with a synthetic project and a Markdown document."""
 
 from cliolens.cli import main
 

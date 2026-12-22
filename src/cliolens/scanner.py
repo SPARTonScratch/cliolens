@@ -1,8 +1,7 @@
-"""Discovery engine.
+"""Scan a project tree.
 
-Walks the project tree, applies the filter pipeline (built-in rules ->
-.gitignore -> user ``--exclude`` patterns), detects binary files, and
-collects file metadata plus content.
+Applies built-in exclusions, .gitignore rules, and user ``--exclude``
+patterns. Detects binary files and collects file metadata and content.
 """
 
 from __future__ import annotations
@@ -20,9 +19,7 @@ from pathspec import GitIgnoreSpec
 
 from .utils import style
 
-# --------------------------------------------------------------------------
-# Built-in exclusions are ALWAYS active (independent of .gitignore handling).
-# --------------------------------------------------------------------------
+# Built-in exclusions are always active, even with --no-gitignore.
 
 EXCLUDED_DIR_NAMES = frozenset(
     {
@@ -34,6 +31,7 @@ EXCLUDED_DIR_NAMES = frozenset(
 EXCLUDED_FILE_NAMES = frozenset(
     {
         ".DS_Store",
+        "cliolens project context.md",
         "Thumbs.db",
         # Dependency lockfiles: large, machine-generated, low value for AI
         # context. The *.lock glob below catches the rest; these are the
@@ -58,12 +56,9 @@ EXCLUDED_FILE_GLOBS = (
     "*.dll", "*.exe", "*.bin", "*.lock",
 )
 
-# --------------------------------------------------------------------------
-# Binary extension blacklist using fast-path classification (no file read).
-# Case-insensitive on ALL platforms: a .PNG is a PNG everywhere.
-# Content sniffing (BinaryDetector.sniff) remains the authority for
-# extensions not listed here.
-# --------------------------------------------------------------------------
+# Extensions that are treated as binary without reading the file.
+# Matching is case-insensitive on every platform.
+# Other extensions are checked by BinaryDetector.sniff.
 
 BINARY_EXTENSIONS = frozenset(
     {
@@ -99,7 +94,7 @@ BINARY_EXTENSIONS = frozenset(
 )
 
 _BINARY_SNIFF_BYTES = 8192          # inspect the first 8KB
-_CONTROL_CHAR_BUDGET = 0.30         # >30% control chars -> binary
+_CONTROL_CHAR_BUDGET = 0.30         # more than 30% control chars means binary
 TRUNCATED_LINE_COUNT = 50           # keep the first 50 lines
 _HEAD_SAMPLE_BYTES = 256 * 1024     # max bytes buffered when truncating
 
@@ -113,9 +108,7 @@ def _fold(name: str) -> str:
     return name.lower() if IS_WINDOWS else name
 
 
-# --------------------------------------------------------------------------
-# Data model
-# --------------------------------------------------------------------------
+# Data model.
 
 
 @dataclass
@@ -128,7 +121,6 @@ class FileEntry:
     is_binary: bool = False
     content: str | None = None      # None for binary entries without --show-binary
     truncated: bool = False         # content holds only the first N lines / bytes
-    omitted_lines: int = 0
     omitted_bytes: int = 0          # bytes omitted for truncated binary content
     head_cut: bool = False          # the raw sample itself was cut mid-file
     mime_type: str = "text/plain"
@@ -144,7 +136,7 @@ class SkipRecord:
 
 @dataclass
 class ScanResult:
-    """Everything the discovery engine produced."""
+    """Result of scanning a project tree."""
 
     root: Path
     entries: list[FileEntry] = field(default_factory=list)
@@ -159,18 +151,21 @@ class ScanResult:
 
     @property
     def files_skipped(self) -> int:
-        return len(self.skipped)
+        return sum(not s.relative_path.endswith("/") for s in self.skipped)
+
+    @property
+    def directories_pruned(self) -> int:
+        return sum(s.relative_path.endswith("/") for s in self.skipped)
 
 
-# --------------------------------------------------------------------------
-# Filter pipeline (chain of responsibility: built-in -> gitignore -> user)
-# --------------------------------------------------------------------------
+# Filter pipeline.
 
 
 class BuiltInFilter:
     """Hard-coded exclusions that are always active."""
 
-    def __init__(self) -> None:
+    def __init__(self, include_secrets: bool = False) -> None:
+        self._include_secrets = include_secrets
         self._dirs = {_fold(n) for n in EXCLUDED_DIR_NAMES}
         self._files = {_fold(n) for n in EXCLUDED_FILE_NAMES}
         self._globs = tuple(_fold(g) for g in EXCLUDED_FILE_GLOBS)
@@ -181,6 +176,15 @@ class BuiltInFilter:
             if folded in self._dirs:
                 return f"built-in: {name}/"
             return None
+        lower = name.casefold()
+        if not self._include_secrets:
+            env = lower == ".env" or lower.startswith(".env.")
+            allowed = lower in {".env.example", ".env.sample", ".env.template"}
+            if ((env and not allowed) or lower in {
+                ".envrc", ".npmrc", ".pypirc", ".netrc", "credentials.json"
+            } or lower.endswith((".pem", ".key", ".p12", ".pfx"))
+                or lower.startswith(("id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"))):
+                return "built-in: secret"
         if folded in self._files:
             return f"built-in: {name}"
         for glob in self._globs:
@@ -252,8 +256,8 @@ class GitignoreFilter:
         self._specs.append((rel_prefix, spec, neg_spec))
 
     def verdict(self, rel_posix: str, is_dir: bool) -> bool | None:
-        """``True`` -> excluded, ``False`` -> explicitly re-included,
-        ``None`` -> no rule matched at any level."""
+        """Return True if excluded, False if re-included by a negation, and
+        None if no rule matched."""
         target = rel_posix + "/" if is_dir else rel_posix
         result: bool | None = None
         for prefix, spec, neg_spec in self._specs:
@@ -316,16 +320,17 @@ class UserExcludeFilter:
 
 
 class FilterPipeline:
-    """Chain of responsibility: built-in -> .gitignore -> user exclusions."""
+    """Apply built-in rules, then .gitignore, then user exclusions."""
 
     def __init__(
         self,
         *,
         use_gitignore: bool,
         user_patterns: Iterable[str],
+        include_secrets: bool = False,
         on_warning: WarnFn | None = None,
     ) -> None:
-        self._built_in = BuiltInFilter()
+        self._built_in = BuiltInFilter(include_secrets)
         self._gitignore = GitignoreFilter(on_warning=on_warning) if use_gitignore else None
         self._user = UserExcludeFilter(user_patterns)
 
@@ -342,9 +347,7 @@ class FilterPipeline:
         return self._user.reason(rel_posix, is_dir)
 
 
-# --------------------------------------------------------------------------
-# Binary detection
-# --------------------------------------------------------------------------
+# Binary detection.
 
 
 class BinaryDetector:
@@ -355,6 +358,8 @@ class BinaryDetector:
         """Return ``(is_binary, best_effort_encoding)`` from the first 8KB."""
         with open(path, "rb") as fh:
             raw = fh.read(_BINARY_SNIFF_BYTES)
+        if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+            return False, "utf-16"
         if b"\x00" in raw:
             return True, "utf-8"
         try:
@@ -374,17 +379,15 @@ class BinaryDetector:
     def classify(path: Path) -> tuple[bool, str]:
         """Classify a file as binary or text.
 
-        Fast path: known binary extension -> binary, no file read.
-        Slow path: anything else -> content-sniff the first 8KB.
+        Known binary extensions are classified without reading the file.
+        Other files are checked by reading the first 8KB.
         """
         if path.suffix.lower() in BINARY_EXTENSIONS:
             return True, "utf-8"
         return BinaryDetector.sniff(path)
 
 
-# --------------------------------------------------------------------------
-# Scanner
-# --------------------------------------------------------------------------
+# Scanner.
 
 
 def _default_warn(message: str) -> None:  # pragma: no cover - trivial
@@ -394,7 +397,7 @@ def _default_warn(message: str) -> None:  # pragma: no cover - trivial
 
 
 class ProjectScanner:
-    """Walks the tree, applies filters, reads content, collects metadata."""
+    """Walk the tree, apply filters, and collect file contents and metadata."""
 
     def __init__(
         self,
@@ -405,6 +408,7 @@ class ProjectScanner:
         user_excludes: Iterable[str] | None = None,
         follow_symlinks: bool = False,
         show_binary: bool = False,
+        include_secrets: bool = False,
         protect_paths: Iterable[Path] | None = None,
         warn: WarnFn = _default_warn,
     ) -> None:
@@ -418,22 +422,31 @@ class ProjectScanner:
         self._pipeline = FilterPipeline(
             use_gitignore=use_gitignore,
             user_patterns=user_excludes or (),
+            include_secrets=include_secrets,
             on_warning=warn,
         )
         self._visited_dirs: set[tuple[int, int]] = set()
 
-    # -- public API ---------------------------------------------------------
+    # Public API.
 
     def scan(self) -> ScanResult:
         result = ScanResult(root=self._root)
+        self._visited_dirs.clear()
+        st = self._root.stat()
+        self._visited_dirs.add((st.st_dev, st.st_ino))
         if self._pipeline.gitignore is not None:
             self._pipeline.gitignore.load_dir(self._root, "")
         self._walk(self._root, "", result)
+        parents = set()
+        for entry in result.entries:
+            parts = entry.relative_path.split("/")[:-1]
+            parents.update("/".join(parts[:i]) for i in range(1, len(parts) + 1))
+        result.directories = [d for d in result.directories if d in parents]
         result.directories.sort(key=str.casefold)
         result.entries.sort(key=lambda e: e.relative_path.casefold())
         return result
 
-    # -- internals ----------------------------------------------------------
+    # Internals.
 
     def _walk(self, dir_path: Path, rel: str, result: ScanResult) -> None:
         if rel and self._pipeline.gitignore is not None:
@@ -443,7 +456,7 @@ class ProjectScanner:
             with os.scandir(dir_path) as it:
                 children = sorted(it, key=lambda e: e.name.casefold())
         except PermissionError:
-            self._warn(f"permission denied: {dir_path} -> directory skipped")
+            self._warn(f"permission denied: {dir_path}; directory skipped")
             return
         except OSError as exc:
             self._warn(f"could not read {dir_path}: {exc}")
@@ -454,10 +467,11 @@ class ProjectScanner:
             rel_child = f"{rel}/{name}" if rel else name
             try:
                 is_symlink = child.is_symlink()
-                is_dir = child.is_dir(follow_symlinks=False)
+                is_dir = child.is_dir(follow_symlinks=True)
             except OSError as exc:
                 self._warn(f"could not stat {child.path}: {exc}")
                 result.skipped.append(SkipRecord(rel_child, "stat failed"))
+                result.files_scanned += 1
                 continue
 
             if is_dir:
@@ -477,7 +491,7 @@ class ProjectScanner:
             result.skipped.append(SkipRecord(rel_child + "/", f"excluded ({reason})"))
             return
 
-        if is_symlink:
+        if self._follow:
             # Loop-safe traversal: never re-enter a directory inode we've seen.
             try:
                 st = child.stat()
@@ -502,7 +516,13 @@ class ProjectScanner:
             result.skipped.append(SkipRecord(rel_child, "broken symlink"))
             return
 
-        if abs_path in self._protect:
+        if is_symlink and not self._follow and not abs_path.resolve().is_relative_to(self._root):
+            result.skipped.append(
+                SkipRecord(rel_child, "outside-root symlink (use --follow-symlinks)")
+            )
+            return
+
+        if abs_path.resolve() in self._protect:
             result.skipped.append(SkipRecord(rel_child, "output file (protected)"))
             return
 
@@ -510,6 +530,17 @@ class ProjectScanner:
         if reason:
             result.skipped.append(SkipRecord(rel_child, f"excluded ({reason})"))
             return
+
+        if child.name.lower().endswith(".md") and "context" in child.name.lower():
+            try:
+                with open(abs_path, encoding="utf-8", errors="replace") as fh:
+                    if fh.readline(256).rstrip("\r\n") == "# Project Context Dump":
+                        result.skipped.append(
+                            SkipRecord(rel_child, "excluded (built-in: context dump)")
+                        )
+                        return
+            except OSError:
+                pass
 
         try:
             size = child.stat().st_size
@@ -521,7 +552,7 @@ class ProjectScanner:
         try:
             is_binary, encoding = BinaryDetector.classify(abs_path)
         except OSError as exc:
-            self._warn(f"could not read {abs_path}: {exc} -> file skipped")
+            self._warn(f"could not read {abs_path}: {exc}; file skipped")
             result.skipped.append(SkipRecord(rel_child, "unreadable (locked?)"))
             return
 
@@ -563,7 +594,7 @@ class ProjectScanner:
             with open(path, encoding=encoding, errors="replace") as fh:
                 content = fh.read()
         except OSError as exc:
-            self._warn(f"could not read {path}: {exc} -> file skipped")
+            self._warn(f"could not read {path}: {exc}; file skipped")
             result.skipped.append(SkipRecord(rel, "unreadable (locked?)"))
             return None
         return FileEntry(
@@ -573,33 +604,31 @@ class ProjectScanner:
     def _read_truncated(
         self, path: Path, rel: str, size: int, encoding: str, result: ScanResult
     ) -> FileEntry | None:
-        """Read only what the truncation notice needs: the first
-        ``TRUNCATED_LINE_COUNT`` lines plus a total line count, without
-        ever holding the whole file in memory."""
+        """Read only the preview sample: at most
+        ``min(max_file_size, 256KB)`` bytes of the file, which the formatter
+        then limits to the first ``TRUNCATED_LINE_COUNT`` lines. Never reads
+        to EOF. For UTF-16 the sample length is kept even so a code unit is
+        never split."""
+        sample_size = min(size, self._max_file_size, _HEAD_SAMPLE_BYTES)
+        if encoding.lower().startswith("utf-16"):
+            sample_size -= sample_size % 2
         try:
-            total_lines = 0
-            head = b""
             with open(path, "rb") as fh:
-                while chunk := fh.read(1 << 20):
-                    total_lines += chunk.count(b"\n")
-                    if len(head) < _HEAD_SAMPLE_BYTES:
-                        head += chunk
-            head_text = head[:_HEAD_SAMPLE_BYTES].decode(encoding, errors="replace")
+                head = fh.read(sample_size)
+            head_text = head.decode(encoding, errors="replace")
         except OSError as exc:
-            self._warn(f"could not read {path}: {exc} -> file skipped")
+            self._warn(f"could not read {path}: {exc}; file skipped")
             result.skipped.append(SkipRecord(rel, "unreadable (locked?)"))
             return None
 
         lines = head_text.splitlines()[:TRUNCATED_LINE_COUNT]
-        omitted = max(total_lines - TRUNCATED_LINE_COUNT, 0)
         return FileEntry(
             relative_path=rel,
             absolute_path=path,
             size_bytes=size,
             content="\n".join(lines),
             truncated=True,
-            omitted_lines=omitted,
-            head_cut=size > len(head),
+            head_cut=len(head) < size,
         )
 
     def _read_binary(self, path: Path, size: int) -> tuple[str | None, bool, int]:
@@ -617,5 +646,5 @@ class ProjectScanner:
             omitted = max(size - self._max_file_size, 0)
             return base64.b64encode(raw).decode("ascii"), truncated, omitted
         except OSError as exc:
-            self._warn(f"could not read {path}: {exc} -> binary content skipped")
+            self._warn(f"could not read {path}: {exc}; binary content skipped")
             return None, False, 0

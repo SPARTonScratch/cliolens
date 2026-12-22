@@ -1,8 +1,7 @@
-"""ClioLens
+"""ClioLens.
 
-Packs a project directory into a single markdown "context dump"
-(directory tree + full file contents + token estimates) designed to be
-attached to web-based AI models for whole-codebase analysis.
+Packs a project directory into one Markdown file with a directory tree,
+file contents, and token estimates.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

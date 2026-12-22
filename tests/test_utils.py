@@ -1,6 +1,13 @@
 import pytest
 
-from cliolens.utils import estimate_tokens, format_count, format_size, parse_size, to_posix
+from cliolens.utils import (
+    estimate_tokens,
+    format_count,
+    format_size,
+    parse_size,
+    supports_color,
+    to_posix,
+)
 
 
 class TestParseSize:
@@ -55,3 +62,9 @@ class TestMisc:
 
     def test_to_posix_passthrough(self):
         assert to_posix("a/b/c.txt") == "a/b/c.txt"
+
+
+def test_no_color_empty_value_disables_color(monkeypatch):
+    monkeypatch.setenv("NO_COLOR", "")
+    monkeypatch.setenv("FORCE_COLOR", "1")
+    assert supports_color() is False

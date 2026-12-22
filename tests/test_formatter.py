@@ -4,8 +4,6 @@ from cliolens import __version__
 from cliolens.formatter import MarkdownFormatter, TreeRenderer, fence_for, language_for
 from cliolens.scanner import FileEntry, ScanResult, SkipRecord
 
-# --------------------------------------------------------------------- tree
-
 
 def test_tree_dirs_before_files():
     tree = TreeRenderer().render(
@@ -38,9 +36,6 @@ def test_tree_empty_project():
     assert TreeRenderer().render("p", [], []) == "p/"
 
 
-# ----------------------------------------------------------------- language
-
-
 def test_language_for_known_extensions():
     assert language_for("src/main.py") == "python"
     assert language_for("x.test.js") == "javascript"
@@ -52,12 +47,9 @@ def test_language_for_known_extensions():
 
 
 def test_language_for_unknown_or_missing():
-    assert language_for("Makefile") == ""
+    assert language_for("Makefile") == "makefile"
     assert language_for(".gitignore") == ""
     assert language_for("archive.zzz") == ""
-
-
-# ----------------------------------------------------------------- document
 
 
 def _sample_result(root: Path) -> ScanResult:
@@ -101,19 +93,35 @@ def test_document_structure(tmp_path):
     assert "@@" not in doc  # placeholders fully substituted
 
 
+def test_header_reports_final_document_size(tmp_path):
+    import re
+
+    doc = MarkdownFormatter(max_file_size_label="100KB").format(
+        _sample_result(tmp_path / "demo")
+    )
+    header = doc.split("---", 1)[0]
+    match = re.search(r"- \*\*Estimated Tokens:\*\* ([\d,]+) \(~([\d,]+) characters\)", header)
+    assert match, "header line not found"
+    reported_tokens = int(match.group(1).replace(",", ""))
+    reported_chars = int(match.group(2).replace(",", ""))
+    assert reported_chars == len(doc)
+    assert reported_tokens == -(-len(doc) // 4)  # ceil(len(doc) / 4)
+
+
 def test_truncation_notice(tmp_path):
     result = ScanResult(root=tmp_path / "demo")
     result.entries = [
         FileEntry(
             "big.js", tmp_path / "big.js", 450 * 1024,
             content="\n".join(f"l{i}" for i in range(50)),
-            truncated=True, omitted_lines=1200,
+            truncated=True,
         )
     ]
     doc = MarkdownFormatter(max_file_size_label="100KB").format(result)
     assert "Content truncated: file is 450.0KB, max allowed is 100KB" in doc
-    assert "First 50 lines shown below:" in doc
-    assert "1,200 more lines omitted" in doc
+    assert "Up to 50 lines, capped at 256KB or 100KB if smaller, shown below:" in doc
+    assert "remainder omitted" in doc
+    assert "more lines omitted" not in doc
 
 
 def test_truncation_uses_language_comment_marker(tmp_path):
@@ -121,7 +129,7 @@ def test_truncation_uses_language_comment_marker(tmp_path):
     result.entries = [
         FileEntry(
             "big.py", tmp_path / "big.py", 200_000,
-            content="x = 1", truncated=True, omitted_lines=10,
+            content="x = 1", truncated=True,
         )
     ]
     doc = MarkdownFormatter(max_file_size_label="100KB").format(result)
@@ -138,7 +146,7 @@ def test_binary_placeholder_by_default(tmp_path):
     ]
     doc = MarkdownFormatter(max_file_size_label="100KB").format(result)
     assert "### assets/img.png" in doc
-    assert "[Binary file: image/png, 24.0KB — content omitted]" in doc
+    assert "[Binary file: image/png, 24.0KB; content omitted]" in doc
 
 
 def test_binary_base64_rendered(tmp_path):

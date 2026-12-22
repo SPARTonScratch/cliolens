@@ -1,6 +1,5 @@
-"""Shared utilities: token estimation, size parsing/formatting, path
-normalisation, and small terminal helpers.
-"""
+"""Token estimation, size parsing and formatting, path helpers, and terminal
+helpers."""
 
 from __future__ import annotations
 
@@ -48,7 +47,7 @@ def parse_size(value: str) -> int:
     match = _SIZE_RE.match(value)
     if match is None:
         raise ValueError(
-            f"invalid size {value!r} -> expected forms like '100KB', '1.5MB', '2GB' or '512'"
+            f"invalid size {value!r}: expected forms like '100KB', '1.5MB', '2GB' or '512'"
         )
     number = float(match.group(1))
     unit = (match.group(2) or "B").upper()
@@ -68,19 +67,19 @@ def format_size(num_bytes: float) -> str:
 
 
 def format_count(n: int) -> str:
-    """``1234567`` -> ``'1,234,567'``."""
+    """Format an integer with thousands separators."""
     return f"{n:,}"
 
 
 def to_posix(path: str | PurePath) -> str:
-    """Normalise any path-ish value to a forward-slash string."""
+    """Normalize a path value to a forward-slash string."""
     return PurePath(path).as_posix()
 
 
 def supports_color(stream=None) -> bool:
     """True when *stream* (default: stderr) can display ANSI colors."""
     stream = stream if stream is not None else sys.stderr
-    if os.environ.get("NO_COLOR"):
+    if "NO_COLOR" in os.environ:
         return False
     if os.environ.get("FORCE_COLOR"):
         return True
@@ -95,8 +94,8 @@ def supports_color(stream=None) -> bool:
 def style(text: str, *codes: str) -> str:
     """Wrap *text* in ANSI codes when the terminal supports color.
 
-    Honors the ``NO_COLOR`` / ``FORCE_COLOR`` conventions. Used only for
-    stderr diagnostics; the dump itself is always plain markdown.
+    Honors the ``NO_COLOR`` and ``FORCE_COLOR`` conventions. Used only for
+    stderr diagnostics. The dump itself is plain Markdown.
     """
     if not supports_color():
         return text

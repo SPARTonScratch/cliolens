@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "cliolens"
-version = "0.1.0"
-description = "Pack an entire project into one AI-ready context file: directory tree, full file contents, and token estimates."
+dynamic = ["version"]
+description = "Pack a project directory into one Markdown file with a directory tree, file contents, and token estimates."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
@@ -43,6 +43,9 @@ cliolens = "cliolens.cli:main"
 [tool.hatch.build.targets.wheel]
 packages = ["src/cliolens"]
 
+[tool.hatch.version]
+path = "src/cliolens/__init__.py"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
@@ -57,3 +60,4 @@ select = ["E", "F", "W", "I", "UP", "B", "SIM", "C4"]
 Homepage = "https://github.com/SPARTonScratch/cliolens"
 Repository = "https://github.com/SPARTonScratch/cliolens"
 Issues = "https://github.com/SPARTonScratch/cliolens/issues"
+Changelog = "https://github.com/SPARTonScratch/cliolens/blob/main/CHANGELOG.md"

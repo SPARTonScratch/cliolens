@@ -7,7 +7,7 @@ def test_version(capsys):
     with pytest.raises(SystemExit) as exc:
         main(["--version"])
     assert exc.value.code == 0
-    assert "0.1.0" in capsys.readouterr().out
+    assert "0.2.0" in capsys.readouterr().out
 
 
 def test_basic_dump_to_file(make_project, tmp_path, capsys):
@@ -45,10 +45,8 @@ def test_file_instead_of_directory(make_project, capsys):
 
 def test_output_path_is_directory(make_project, capsys):
     root = make_project({"a.txt": "x"})
-    with pytest.raises(SystemExit) as exc:
-        main([str(root), "-o", str(root)])
-    assert exc.value.code == 1
-    assert "is a directory" in capsys.readouterr().err
+    assert main([str(root), "-o", str(root)]) == 0
+    assert len(list(root.glob("demo-context-*.md"))) == 1
 
 
 def test_invalid_size_is_usage_error(make_project):
@@ -56,6 +54,94 @@ def test_invalid_size_is_usage_error(make_project):
     with pytest.raises(SystemExit) as exc:
         main([str(root), "-m", "banana"])
     assert exc.value.code == 2  # argparse convention for bad flag values
+
+
+def test_empty_output_is_usage_error(make_project):
+    root = make_project({"a.txt": "x"})
+    with pytest.raises(SystemExit) as exc:
+        main([str(root), "-o", ""])
+    assert exc.value.code == 2
+
+
+def test_empty_output_dir_is_usage_error(make_project):
+    root = make_project({"a.txt": "x"})
+    with pytest.raises(SystemExit) as exc:
+        main([str(root), "--output-dir", ""])
+    assert exc.value.code == 2
+
+
+def test_zero_max_file_size_is_usage_error(make_project):
+    root = make_project({"a.txt": "x"})
+    with pytest.raises(SystemExit) as exc:
+        main([str(root), "-m", "0"])
+    assert exc.value.code == 2
+
+
+def test_dry_run_splits_skipped_files_and_pruned_dirs(make_project, capsys):
+    root = make_project({
+        "keep.py": "x = 1\n",
+        ".env": "secret\n",
+        "node_modules/junk.js": "junk\n",
+    })
+    assert main([str(root), "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "would skip files (1):" in out
+    assert "would prune directories (1):" in out
+    assert ".env" in out
+    assert "node_modules/" in out
+
+
+def test_max_tokens_warning_uses_document_tokens(make_project, capsys):
+    root = make_project({
+        "huge.py": "x" * 4000,
+        "mid.py": "y" * 2000,
+        "small.py": "z" * 100,
+    })
+    # Document exceeds 900 tokens, but the last contributor (small.py, about
+    # 25 tokens) is under the limit. Shadowing would suppress the warning.
+    assert main([str(root), "-o", "-", "-t", "900"]) == 0
+    assert "WARNING" in capsys.readouterr().err
+
+
+def test_largest_content_contributors_excludes_binary_placeholder(make_project, tmp_path, capsys):
+    root = make_project({
+        "real.py": "x = 1\n" * 200,
+        "huge.png": b"\x89PNG\x00\x00" + b"\x00" * 10_000,
+    })
+    out = tmp_path / "ctx.md"
+    assert main([str(root), "-o", str(out)]) == 0
+    err = capsys.readouterr().err
+    assert "largest content contributors:" in err
+    assert "real.py" in err
+    assert "huge.png" not in err
+
+
+def test_relative_default_downloads_fails(make_project, monkeypatch, capsys):
+    from pathlib import Path
+
+    import cliolens.cli as cli
+
+    root = make_project({"a.txt": "x"})
+    monkeypatch.delenv("CLIOLENS_OUTPUT_DIR")
+    monkeypatch.setattr(cli, "_downloads", lambda: Path("relative/Downloads"))
+    with pytest.raises(SystemExit) as exc:
+        main([str(root)])
+    assert exc.value.code == 1
+    assert "not absolute" in capsys.readouterr().err
+
+
+def test_interrupt_message_does_not_claim_no_output_written(make_project, monkeypatch, capsys):
+    import cliolens.cli as cli
+
+    def boom(argv):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "_run", boom)
+    root = make_project({"a.txt": "x"})
+    assert main([str(root)]) == 130
+    err = capsys.readouterr().err
+    assert "interrupted" in err
+    assert "no output written" not in err
 
 
 def test_dry_run_writes_nothing(make_project, tmp_path, capsys):
@@ -93,8 +179,7 @@ def test_overwrite_existing_output(make_project, tmp_path):
 def test_default_output_filename(make_project, tmp_path):
     root = make_project({"a.py": "x = 1\n"})
     assert main([str(root)]) == 0
-    out = tmp_path / "cliolens project context.md"
-    assert out.exists()
+    out, = (tmp_path / "output").glob("demo-context-*.md")
     assert "# Project Context Dump" in out.read_text(encoding="utf-8")
 
 

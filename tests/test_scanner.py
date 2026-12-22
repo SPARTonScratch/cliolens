@@ -18,9 +18,6 @@ def rel_paths(result):
     return {e.relative_path for e in result.entries}
 
 
-# ---------------------------------------------------------------- discovery
-
-
 def test_empty_directory(tmp_path):
     result = scan(tmp_path)
     assert result.entries == []
@@ -53,9 +50,6 @@ def test_paths_with_spaces(make_project):
 def test_unicode_paths(make_project):
     root = make_project({"données/résumé.txt": "café\n"})
     assert "données/résumé.txt" in rel_paths(scan(root))
-
-
-# ----------------------------------------------------------------- filtering
 
 
 def test_builtin_exclusions(make_project):
@@ -139,6 +133,29 @@ def test_case_folding_on_windows(monkeypatch):
     assert filt.reason("Package.JSON", is_dir=False) is None
 
 
+def test_context_dump_guard_without_protect_paths(make_project):
+    root = make_project({
+        "proj-context.md": "# Project Context Dump\nprevious dump\n",
+        "context.md": "# Project Context Dump\nprevious dump\n",
+        "notes-context.md": "ordinary doc\n",
+    })
+    result = scan(root)
+    names = rel_paths(result)
+    assert "proj-context.md" not in names
+    assert "context.md" not in names
+    assert "notes-context.md" in names
+
+
+def test_envrc_excluded_by_secret_rules(make_project):
+    root = make_project({
+        ".envrc": "export SECRET=1\n",
+        "keep.py": "x = 1\n",
+    })
+    result = scan(root)
+    assert rel_paths(result) == {"keep.py"}
+    assert any("secret" in s.reason for s in result.skipped)
+
+
 def test_output_file_protected(make_project):
     root = make_project({"a.py": "x\n"})
     out = root / "context.md"
@@ -146,9 +163,6 @@ def test_output_file_protected(make_project):
     result = scan(root, protect_paths={out})
     assert "context.md" not in rel_paths(result)
     assert any("protected" in s.reason for s in result.skipped)
-
-
-# ------------------------------------------------------------------- binary
 
 
 def test_binary_detector_null_bytes(tmp_path):
@@ -224,26 +238,26 @@ def test_binary_truncation_with_flag(make_project):
     assert len(base64.b64decode(entry.content)) == 1024
 
 
-def test_extension_blacklist_overrides_content(make_project):
+def test_listed_binary_extension_overrides_content(make_project):
     """A .jpg containing valid UTF-8 text is still binary so the extension wins."""
     root = make_project({"fake.jpg": "this is actually text\n"})
     result = scan(root)
     assert result.entries[0].is_binary
 
 
-def test_extension_blacklist_case_insensitive(make_project):
+def test_listed_binary_extension_case_insensitive(make_project):
     root = make_project({"PHOTO.JPG": b"\xff\xd8\xff\xe0"})
     result = scan(root)
     assert result.entries[0].is_binary
 
 
-def test_gltf_blacklisted(make_project):
+def test_gltf_is_binary(make_project):
     root = make_project({"model.gltf": '{"asset": {}}'})
     result = scan(root)
     assert result.entries[0].is_binary
 
 
-def test_pickle_blacklisted(make_project):
+def test_pickle_is_binary(make_project):
     root = make_project({"data.pkl": b"\x80\x05"})
     result = scan(root)
     assert result.entries[0].is_binary
@@ -263,7 +277,14 @@ def test_unknown_extension_falls_back_to_sniff(make_project):
     assert result.entries[0].is_binary
 
 
-# ---------------------------------------------------------------- truncation
+def test_utf16_truncated_sample_stays_even(make_project):
+    raw = "héllo wörld wörld wörld wörld wörld".encode("utf-16")
+    root = make_project({"utf.txt": raw})
+    result = scan(root, max_file_size=7)
+    entry = result.entries[0]
+    assert entry.truncated
+    assert entry.content  # successfully decoded, byte-unit aligned
+    assert entry.head_cut
 
 
 def test_large_file_truncated(make_project):
@@ -272,18 +293,15 @@ def test_large_file_truncated(make_project):
     result = scan(root, max_file_size=1024)
     entry = result.entries[0]
     assert entry.truncated
-    assert entry.omitted_lines == 150
     assert entry.content.startswith("line 0")
     assert entry.content.count("\n") == 49  # 50 lines joined
+    assert entry.head_cut
 
 
 def test_size_boundary_not_truncated(make_project):
     root = make_project({"exact.txt": "a" * 1024})
     result = scan(root, max_file_size=1024)
     assert not result.entries[0].truncated
-
-
-# ------------------------------------------------------------------ symlinks
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="creating symlinks needs admin on Windows")
@@ -306,9 +324,6 @@ def test_symlink_loop_is_safe_when_following(tmp_path):
     result = scan(root, follow_symlinks=True)  # must terminate
     assert "src/a.py" in rel_paths(result)
     assert any("loop" in s.reason for s in result.skipped)
-
-
-# --------------------------------------------------------------- permissions
 
 
 @pytest.mark.skipif(

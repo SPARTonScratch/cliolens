@@ -29,8 +29,10 @@ def make_project(tmp_path: Path):
 
     return _make
 
+
 @pytest.fixture(autouse=True)
 def _isolate_cwd(tmp_path, monkeypatch):
     """Run every test from a private directory, so a default-output run
     can never drop files into the real project."""
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CLIOLENS_OUTPUT_DIR", str(tmp_path / "output"))
